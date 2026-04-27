@@ -346,11 +346,12 @@ var _ = Describe("Main", func() {
 			plugin.stateCache = cache.NewStateCache()
 			plugin.nsManager = nil
 			plugin.rdmaManager = nil
-			conf := generateNetConfCmdDel("rdma-net")
+			conf := generateNetConfCmdDel("rdma-net", rdmaTypes.RDMAQoS{})
 			args := generateArgs("", "container-1", "net1", &conf)
 			ref := plugin.stateCache.GetStateRef(conf.Name, args.ContainerID, args.IfName)
-			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4")
+			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4", rdmaTypes.RDMAQoS{})
 			Expect(plugin.stateCache.Save(ref, &state)).To(Succeed())
+			rdmaQoSManagerMock.On("SetRdmaDevQoS", nil, "mlx5_4", rdmaTypes.RDMAQoS{}).Return(nil)
 
 			Expect(plugin.CmdDel(&args)).To(Succeed())
 			_, err := os.Stat(filepath.Join(cache.CacheDir, string(ref)))
@@ -359,22 +360,26 @@ var _ = Describe("Main", func() {
 		})
 
 		It("keeps DEL successful when cache deletion fails after the namespace is gone", func() {
-			conf := generateNetConfCmdDel("rdma-cleanup-failure")
+			conf := generateNetConfCmdDel("rdma-cleanup-failure", rdmaTypes.RDMAQoS{})
 			args := generateArgs("", "container-1", "net1", &conf)
 			ref := cache.StateRef("some-ref")
 			stateCacheMock.On("GetStateRef", conf.Name, args.ContainerID, args.IfName).Return(ref).Once()
-			stateCacheMock.On("Load", ref, mock.Anything).Return(nil).Once()
+			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4", rdmaTypes.RDMAQoS{})
+			stateCacheMock.On("Load", ref, mock.Anything).Return(nil).Run(func(args mock.Arguments) {
+				*args.Get(1).(*rdmaTypes.RdmaNetState) = state
+			}).Once()
 			stateCacheMock.On("Delete", ref).Return(errors.New("cache is read-only")).Once()
+			rdmaQoSManagerMock.On("SetRdmaDevQoS", nil, "mlx5_4", rdmaTypes.RDMAQoS{}).Return(nil)
 
 			Expect(plugin.CmdDel(&args)).To(Succeed(), "a cache deletion failure must not fail DEL")
 			Expect(stateCacheMock.AssertExpectations(GinkgoT())).To(BeTrue(), "DEL must perform the expected cache operations")
 		})
 
 		It("keeps DEL successful when cache deletion fails after device restoration", func() {
-			conf := generateNetConfCmdDel("rdma-cleanup-failure")
+			conf := generateNetConfCmdDel("rdma-cleanup-failure", rdmaTypes.RDMAQoS{})
 			args := generateArgs("/proc/12444/ns/net", "container-1", "net1", &conf)
 			ref := cache.StateRef("some-ref")
-			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4")
+			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4", rdmaTypes.RDMAQoS{})
 			stateCacheMock.On("GetStateRef", conf.Name, args.ContainerID, args.IfName).Return(ref).Once()
 			stateCacheMock.On("Load", ref, mock.Anything).Return(nil).Run(func(args mock.Arguments) {
 				*args.Get(1).(*rdmaTypes.RdmaNetState) = state
@@ -383,6 +388,7 @@ var _ = Describe("Main", func() {
 			Expect(err).NotTo(HaveOccurred(), "the restore fixture must provide the default namespace")
 			rdmaMgrMock.On("MoveRdmaDevToNs", state.ContainerRdmaDevName, targetNs).Return(nil).Once()
 			stateCacheMock.On("Delete", ref).Return(errors.New("cache is read-only")).Once()
+			rdmaQoSManagerMock.On("SetRdmaDevQoS", nil, "mlx5_4", rdmaTypes.RDMAQoS{}).Return(nil)
 
 			Expect(plugin.CmdDel(&args)).To(Succeed(), "a cache deletion failure must not retry an already-restored device")
 			Expect(rdmaMgrMock.AssertExpectations(GinkgoT())).To(BeTrue(), "DEL must restore the device once")
@@ -390,10 +396,10 @@ var _ = Describe("Main", func() {
 		})
 
 		It("preserves cached state when restoring the RDMA device fails", func() {
-			conf := generateNetConfCmdDel("rdma-net")
+			conf := generateNetConfCmdDel("rdma-net", rdmaTypes.RDMAQoS{})
 			args := generateArgs("/proc/12444/ns/net", "container-1", "net1", &conf)
 			ref := cache.StateRef("some-ref")
-			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4")
+			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4", rdmaTypes.RDMAQoS{})
 			stateCacheMock.On("GetStateRef", conf.Name, args.ContainerID, args.IfName).Return(ref)
 			stateCacheMock.On("Load", ref, mock.Anything).Return(nil).Run(func(args mock.Arguments) {
 				*args.Get(1).(*rdmaTypes.RdmaNetState) = state
