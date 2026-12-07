@@ -38,7 +38,7 @@ import (
 	rdmaTypes "github.com/k8snetworkplumbingwg/rdma-cni/pkg/types"
 )
 
-func generateNetConfCmdDel(netName string) rdmaTypes.RdmaNetConf {
+func generateNetConfCmdDel(netName string, qos rdmaTypes.RDMAQoS) rdmaTypes.RdmaNetConf {
 	return rdmaTypes.RdmaNetConf{
 		NetConf: types.NetConf{
 			CNIVersion:    "0.4.0",
@@ -51,10 +51,11 @@ func generateNetConfCmdDel(netName string) rdmaTypes.RdmaNetConf {
 			PrevResult:    nil,
 		},
 		DeviceID: "",
+		RDMAQoS:  qos,
 	}
 }
 
-func generateNetConfCmdAdd(netName, cIfname, deviceID string) rdmaTypes.RdmaNetConf {
+func generateNetConfCmdAdd(netName, cIfname, deviceID string, rdmaDevName string, qos rdmaTypes.RDMAQoS) rdmaTypes.RdmaNetConf {
 	prevResult := current.Result{
 		CNIVersion: "0.4.0",
 		Interfaces: []*current.Interface{{
@@ -82,6 +83,8 @@ func generateNetConfCmdAdd(netName, cIfname, deviceID string) rdmaTypes.RdmaNetC
 			PrevResult:    nil,
 		},
 		DeviceID: deviceID,
+		RDMAQoS:  qos,
+		Args:     rdmaTypes.CNIArgs{CNI: rdmaTypes.RdmaCNIArgs{RDMADeviceName: rdmaDevName}},
 	}
 }
 
@@ -97,11 +100,12 @@ func generateArgs(nsPath, cid, cIfname string, netconf *rdmaTypes.RdmaNetConf) s
 	}
 }
 
-func generateRdmaNetState(deviceID, sanboxRdmaDev, containerRdmaDev string) rdmaTypes.RdmaNetState {
+func generateRdmaNetState(deviceID, sanboxRdmaDev, containerRdmaDev string, qos rdmaTypes.RDMAQoS) rdmaTypes.RdmaNetState {
 	state := rdmaTypes.NewRdmaNetState()
 	state.DeviceID = deviceID
 	state.SandboxRdmaDevName = sanboxRdmaDev
 	state.ContainerRdmaDevName = containerRdmaDev
+	state.RDMAQoS = qos
 	return state
 }
 
@@ -143,11 +147,12 @@ func (nsm *dummyNsMananger) GetCurrentNS() (ns.NetNS, error) {
 
 var _ = Describe("Main", func() {
 	var (
-		plugin         rdmaCniPlugin
-		dummyNsMgr     dummyNsMananger
-		rdmaMgrMock    rdmaMocks.MockManager
-		stateCacheMock cacheMocks.MockStateCache
-		t              GinkgoTInterface
+		plugin             rdmaCniPlugin
+		dummyNsMgr         dummyNsMananger
+		rdmaMgrMock        rdmaMocks.MockManager
+		rdmaQoSManagerMock rdmaMocks.MockQoSManager
+		stateCacheMock     cacheMocks.MockStateCache
+		t                  GinkgoTInterface
 	)
 
 	JustBeforeEach(func() {
@@ -157,6 +162,7 @@ var _ = Describe("Main", func() {
 		t = GinkgoT()
 		plugin = rdmaCniPlugin{
 			rdmaManager: &rdmaMgrMock,
+			qosManager:  &rdmaQoSManagerMock,
 			stateCache:  &stateCacheMock,
 			nsManager:   &dummyNsMgr,
 		}
@@ -244,18 +250,24 @@ var _ = Describe("Main", func() {
 			It("Should succeed and move Rdma device associated with provided PCI DeviceID to Namespace", func() {
 				pciDev := "0000:04:00.5"
 				netName := "rdma-net"
-				rdmaDev := "mlx5_4"
 				cIfname := "net1"
+				origRdmaDev := "mlx5_4"
 				cid := "a1b2c3d4e5f6"
+				qos := rdmaTypes.RDMAQoS{TOS: 96, TC: 26}
+				hostQos := rdmaTypes.RDMAQoS{TOS: 0, TC: 0}
 				cnsPath := "/proc/12444/ns/net"
 				cns, _ := dummyNsMgr.GetNS(cnsPath)
-				netconf := generateNetConfCmdAdd(netName, cIfname, pciDev)
+				netconf := generateNetConfCmdAdd(netName, cIfname, pciDev, "", qos)
 				args := generateArgs(cnsPath, cid, cIfname, &netconf)
 				rdmaMgrMock.On("GetSystemRdmaMode").Return(rdma.RdmaSysModeExclusive, nil)
-				rdmaMgrMock.On("GetRdmaDevsForPciDev", pciDev).Return([]string{rdmaDev}, nil)
-				rdmaMgrMock.On("MoveRdmaDevToNs", rdmaDev, cns).Return(nil)
+				rdmaMgrMock.On("GetRdmaDevsForPciDev", pciDev).Return([]string{origRdmaDev}, nil)
+				rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, cns).Return(nil)
+				rdmaQoSManagerMock.On("LoadRdmaCniQoSConfig", qos).Return(nil)
+				rdmaQoSManagerMock.On("GetRdmaDevQoS", origRdmaDev).Return(hostQos, qos, nil)
+				rdmaQoSManagerMock.On("SetRdmaDevQoS", nil, origRdmaDev, rdmaTypes.RDMAQoS{TOS: 0, TC: qos.TC}).Return(nil)
+				rdmaQoSManagerMock.On("SetRdmaDevQoS", cns, origRdmaDev, rdmaTypes.RDMAQoS{TOS: qos.TOS, TC: 0}).Return(nil)
 				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
-				expectedState := generateRdmaNetState(pciDev, rdmaDev, rdmaDev)
+				expectedState := generateRdmaNetState(pciDev, origRdmaDev, origRdmaDev, hostQos)
 				stateCacheMock.On("Save", mock.AnythingOfType("cache.StateRef"), &expectedState).Return(nil)
 				err := plugin.CmdAdd(&args)
 				Expect(err).ToNot(HaveOccurred())
@@ -265,18 +277,53 @@ var _ = Describe("Main", func() {
 			It("Should succeed and move Rdma device associated with auxiliary device DeviceID to Namespace", func() {
 				auxDev := "mlx5_core.sf.6"
 				netName := "rdma-net"
-				rdmaDev := "mlx5_6"
 				cIfname := "net2"
+				origRdmaDev := "mlx5_6"
 				cid := "a6b5c4d3e2f1"
+				qos := rdmaTypes.RDMAQoS{TOS: 102, TC: 10}
+				hostQos := rdmaTypes.RDMAQoS{TOS: 51, TC: 5}
 				cnsPath := "/proc/11142/ns/net"
 				cns, _ := dummyNsMgr.GetNS(cnsPath)
-				netconf := generateNetConfCmdAdd(netName, cIfname, auxDev)
+				netconf := generateNetConfCmdAdd(netName, cIfname, auxDev, "", qos)
 				args := generateArgs(cnsPath, cid, cIfname, &netconf)
 				rdmaMgrMock.On("GetSystemRdmaMode").Return(rdma.RdmaSysModeExclusive, nil)
-				rdmaMgrMock.On("GetRdmaDevsForAuxDev", auxDev).Return([]string{rdmaDev}, nil)
+				rdmaMgrMock.On("GetRdmaDevsForAuxDev", auxDev).Return([]string{origRdmaDev}, nil)
+				rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, cns).Return(nil)
+				rdmaQoSManagerMock.On("LoadRdmaCniQoSConfig", qos).Return(nil)
+				rdmaQoSManagerMock.On("GetRdmaDevQoS", origRdmaDev).Return(hostQos, qos, nil)
+				rdmaQoSManagerMock.On("SetRdmaDevQoS", nil, origRdmaDev, rdmaTypes.RDMAQoS{TOS: 0, TC: qos.TC}).Return(nil)
+				rdmaQoSManagerMock.On("SetRdmaDevQoS", cns, origRdmaDev, rdmaTypes.RDMAQoS{TOS: qos.TOS, TC: 0}).Return(nil)
+				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
+				expectedState := generateRdmaNetState(auxDev, origRdmaDev, origRdmaDev, hostQos)
+				stateCacheMock.On("Save", mock.AnythingOfType("cache.StateRef"), &expectedState).Return(nil)
+				err := plugin.CmdAdd(&args)
+				Expect(err).ToNot(HaveOccurred())
+				rdmaMgrMock.AssertExpectations(t)
+				stateCacheMock.AssertExpectations(t)
+			})
+			It("Should succeed and move Rdma device associated with provided PCI DeviceID to Namespace with custom RDMA device name", func() {
+				pciDev := "0000:04:00.5"
+				netName := "rdma-net"
+				cIfname := "net1"
+				rdmaDev := rdmaDevPrefix + cIfname
+				origRdmaDev := "mlx5_4"
+				customRdmaDev := "custom-rdma"
+				qos := rdmaTypes.RDMAQoS{TOS: 96, TC: 26}
+				cid := "a1b2c3d4e5f6"
+				cnsPath := "/proc/12444/ns/net"
+				cns, _ := dummyNsMgr.GetNS(cnsPath)
+				netconf := generateNetConfCmdAdd(netName, cIfname, pciDev, customRdmaDev, qos)
+				args := generateArgs(cnsPath, cid, cIfname, &netconf)
+				rdmaMgrMock.On("GetSystemRdmaMode").Return(rdma.RdmaSysModeExclusive, nil)
+				rdmaMgrMock.On("GetRdmaDevsForPciDev", pciDev).Return([]string{origRdmaDev}, nil)
+				rdmaMgrMock.On("SetRdmaDevName", origRdmaDev, customRdmaDev).Return(nil)
+				rdmaDev = netconf.Args.CNI.RDMADeviceName
+				rdmaQoSManagerMock.On("GetRdmaDevQoS", rdmaDev).Return(rdmaTypes.RDMAQoS{TOS: 0, TC: 0}, qos, nil)
+				rdmaQoSManagerMock.On("SetRdmaDevQoS", nil, rdmaDev, rdmaTypes.RDMAQoS{TOS: 0, TC: qos.TC}).Return(nil)
+				rdmaQoSManagerMock.On("SetRdmaDevQoS", cns, rdmaDev, rdmaTypes.RDMAQoS{TOS: qos.TOS, TC: 0}).Return(nil)
 				rdmaMgrMock.On("MoveRdmaDevToNs", rdmaDev, cns).Return(nil)
 				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
-				expectedState := generateRdmaNetState(auxDev, rdmaDev, rdmaDev)
+				expectedState := generateRdmaNetState(pciDev, origRdmaDev, rdmaDev, rdmaTypes.RDMAQoS{TOS: 0, TC: 0})
 				stateCacheMock.On("Save", mock.AnythingOfType("cache.StateRef"), &expectedState).Return(nil)
 				err := plugin.CmdAdd(&args)
 				Expect(err).ToNot(HaveOccurred())
@@ -295,11 +342,12 @@ var _ = Describe("Main", func() {
 			plugin.stateCache = cache.NewStateCache()
 			plugin.nsManager = nil
 			plugin.rdmaManager = nil
-			conf := generateNetConfCmdDel("rdma-net")
+			conf := generateNetConfCmdDel("rdma-net", rdmaTypes.RDMAQoS{})
 			args := generateArgs("", "container-1", "net1", &conf)
 			ref := plugin.stateCache.GetStateRef(conf.Name, args.ContainerID, args.IfName)
-			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4")
+			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4", rdmaTypes.RDMAQoS{})
 			Expect(plugin.stateCache.Save(ref, &state)).To(Succeed())
+			rdmaQoSManagerMock.On("SetRdmaDevQoS", nil, "mlx5_4", rdmaTypes.RDMAQoS{}).Return(nil)
 
 			Expect(plugin.CmdDel(&args)).To(Succeed())
 			_, err := os.Stat(filepath.Join(cache.CacheDir, string(ref)))
@@ -308,22 +356,26 @@ var _ = Describe("Main", func() {
 		})
 
 		It("keeps DEL successful when cache deletion fails after the namespace is gone", func() {
-			conf := generateNetConfCmdDel("rdma-cleanup-failure")
+			conf := generateNetConfCmdDel("rdma-cleanup-failure", rdmaTypes.RDMAQoS{})
 			args := generateArgs("", "container-1", "net1", &conf)
 			ref := cache.StateRef("some-ref")
 			stateCacheMock.On("GetStateRef", conf.Name, args.ContainerID, args.IfName).Return(ref).Once()
-			stateCacheMock.On("Load", ref, mock.Anything).Return(nil).Once()
+			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4", rdmaTypes.RDMAQoS{})
+			stateCacheMock.On("Load", ref, mock.Anything).Return(nil).Run(func(args mock.Arguments) {
+				*args.Get(1).(*rdmaTypes.RdmaNetState) = state
+			}).Once()
 			stateCacheMock.On("Delete", ref).Return(errors.New("cache is read-only")).Once()
+			rdmaQoSManagerMock.On("SetRdmaDevQoS", nil, "mlx5_4", rdmaTypes.RDMAQoS{}).Return(nil)
 
 			Expect(plugin.CmdDel(&args)).To(Succeed(), "a cache deletion failure must not fail DEL")
 			Expect(stateCacheMock.AssertExpectations(GinkgoT())).To(BeTrue(), "DEL must perform the expected cache operations")
 		})
 
 		It("keeps DEL successful when cache deletion fails after device restoration", func() {
-			conf := generateNetConfCmdDel("rdma-cleanup-failure")
+			conf := generateNetConfCmdDel("rdma-cleanup-failure", rdmaTypes.RDMAQoS{})
 			args := generateArgs("/proc/12444/ns/net", "container-1", "net1", &conf)
 			ref := cache.StateRef("some-ref")
-			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4")
+			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4", rdmaTypes.RDMAQoS{})
 			stateCacheMock.On("GetStateRef", conf.Name, args.ContainerID, args.IfName).Return(ref).Once()
 			stateCacheMock.On("Load", ref, mock.Anything).Return(nil).Run(func(args mock.Arguments) {
 				*args.Get(1).(*rdmaTypes.RdmaNetState) = state
@@ -332,6 +384,7 @@ var _ = Describe("Main", func() {
 			Expect(err).NotTo(HaveOccurred(), "the restore fixture must provide the default namespace")
 			rdmaMgrMock.On("MoveRdmaDevToNs", state.ContainerRdmaDevName, targetNs).Return(nil).Once()
 			stateCacheMock.On("Delete", ref).Return(errors.New("cache is read-only")).Once()
+			rdmaQoSManagerMock.On("SetRdmaDevQoS", nil, "mlx5_4", rdmaTypes.RDMAQoS{}).Return(nil)
 
 			Expect(plugin.CmdDel(&args)).To(Succeed(), "a cache deletion failure must not retry an already-restored device")
 			Expect(rdmaMgrMock.AssertExpectations(GinkgoT())).To(BeTrue(), "DEL must restore the device once")
@@ -339,10 +392,10 @@ var _ = Describe("Main", func() {
 		})
 
 		It("preserves cached state when restoring the RDMA device fails", func() {
-			conf := generateNetConfCmdDel("rdma-net")
+			conf := generateNetConfCmdDel("rdma-net", rdmaTypes.RDMAQoS{})
 			args := generateArgs("/proc/12444/ns/net", "container-1", "net1", &conf)
 			ref := cache.StateRef("some-ref")
-			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4")
+			state := generateRdmaNetState("0000:04:00.5", "mlx5_4", "mlx5_4", rdmaTypes.RDMAQoS{})
 			stateCacheMock.On("GetStateRef", conf.Name, args.ContainerID, args.IfName).Return(ref)
 			stateCacheMock.On("Load", ref, mock.Anything).Return(nil).Run(func(args mock.Arguments) {
 				*args.Get(1).(*rdmaTypes.RdmaNetState) = state
@@ -367,19 +420,24 @@ var _ = Describe("Main", func() {
 				netName := "rdma-net"
 				rdmaDev := "mlx5_4"
 				cIfname := "net1"
+				containerRdmaDev := rdmaDevPrefix + cIfname
 				cid := "a1b2c3d4e5f6"
 				cnsPath := "/proc/12444/ns/net"
 				cns, _ := dummyNsMgr.GetCurrentNS()
-				rdmaState := generateRdmaNetState(pciDev, rdmaDev, rdmaDev)
-				netconf := generateNetConfCmdDel(netName)
+				qos := rdmaTypes.RDMAQoS{TOS: 96, TC: 33}
+				rdmaState := generateRdmaNetState(pciDev, rdmaDev, containerRdmaDev, rdmaTypes.RDMAQoS{TOS: 0, TC: 0})
+				netconf := generateNetConfCmdDel(netName, qos)
 				args := generateArgs(cnsPath, cid, cIfname, &netconf)
+				rdmaQoSManagerMock.On("LoadRdmaCniQoSConfig", qos).Return(nil)
+				rdmaQoSManagerMock.On("SetRdmaDevQoS", nil, containerRdmaDev, rdmaState.RDMAQoS).Return(nil)
 				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
 				stateCacheMock.On("Load", mock.AnythingOfType("cache.StateRef"),
 					mock.AnythingOfType("*types.RdmaNetState")).Return(nil).Run(func(args mock.Arguments) {
 					arg := args.Get(1).(*rdmaTypes.RdmaNetState)
 					*arg = rdmaState
 				})
-				rdmaMgrMock.On("MoveRdmaDevToNs", rdmaDev, cns).Return(nil)
+				rdmaMgrMock.On("MoveRdmaDevToNs", containerRdmaDev, cns).Return(nil)
+				rdmaMgrMock.On("SetRdmaDevName", containerRdmaDev, rdmaDev).Return(nil)
 				stateCacheMock.On("Delete", mock.AnythingOfType("cache.StateRef")).Return(nil)
 				err := plugin.CmdDel(&args)
 				Expect(err).ToNot(HaveOccurred())
@@ -391,19 +449,24 @@ var _ = Describe("Main", func() {
 				netName := "rdma-net"
 				rdmaDev := "mlx5_6"
 				cIfname := "net2"
+				containerRdmaDev := rdmaDevPrefix + cIfname
 				cid := "a1b2c3d4e5f6"
+				qos := rdmaTypes.RDMAQoS{TOS: 102, TC: 55}
 				cnsPath := "/proc/12444/ns/net"
 				cns, _ := dummyNsMgr.GetCurrentNS()
-				rdmaState := generateRdmaNetState(auxDev, rdmaDev, rdmaDev)
-				netconf := generateNetConfCmdDel(netName)
+				rdmaState := generateRdmaNetState(auxDev, rdmaDev, containerRdmaDev, rdmaTypes.RDMAQoS{TOS: 0, TC: 0})
+				netconf := generateNetConfCmdDel(netName, qos)
 				args := generateArgs(cnsPath, cid, cIfname, &netconf)
+				rdmaQoSManagerMock.On("LoadRdmaCniQoSConfig", qos).Return(nil)
+				rdmaQoSManagerMock.On("SetRdmaDevQoS", nil, containerRdmaDev, rdmaState.RDMAQoS).Return(nil)
 				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
 				stateCacheMock.On("Load", mock.AnythingOfType("cache.StateRef"),
 					mock.AnythingOfType("*types.RdmaNetState")).Return(nil).Run(func(args mock.Arguments) {
 					arg := args.Get(1).(*rdmaTypes.RdmaNetState)
 					*arg = rdmaState
 				})
-				rdmaMgrMock.On("MoveRdmaDevToNs", rdmaDev, cns).Return(nil)
+				rdmaMgrMock.On("MoveRdmaDevToNs", containerRdmaDev, cns).Return(nil)
+				rdmaMgrMock.On("SetRdmaDevName", containerRdmaDev, rdmaDev).Return(nil)
 				stateCacheMock.On("Delete", mock.AnythingOfType("cache.StateRef")).Return(nil)
 				err := plugin.CmdDel(&args)
 				Expect(err).ToNot(HaveOccurred())
